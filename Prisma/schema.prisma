@@ -1,0 +1,242 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum OrderStatus {
+  PENDING_PAYMENT
+  CONFIRMED
+  PREPARING
+  OUT_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+  EXPIRED
+}
+
+enum HandoffRule {
+  HAND_TO_RECIPIENT
+  LEAVE_AT_DOOR
+  CALL_ON_ARRIVAL
+}
+
+enum PaymentProvider {
+  CHAPA
+  STRIPE
+}
+
+enum AddOnCategory {
+  VASE
+  GIFT
+  CARD
+}
+
+// --- Cooler & Perishable Stem Inventory ---
+
+model StemSku {
+  id          String           @id @default(cuid())
+  skuCode     String           @unique // e.g. "ROSE-RED-60CM"
+  name        String           // e.g. "Ecuadorian Red Rose"
+  color       String
+  unitCostCents Int
+  batches     StemBatch[]
+  recipes     TierStemRecipe[]
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+}
+
+model StemBatch {
+  id             String   @id @default(cuid())
+  stemSkuId      String
+  stemSku        StemSku  @relation(fields: [stemSkuId], references: [id], onDelete: Restrict)
+  batchCode      String   @unique
+  receivedAt     DateTime @default(now())
+  expiresAt      DateTime // Cooler vase-life cutoff; expired batches excluded from allocation
+  availableStems Int      // Physical stems remaining minus active soft holds & confirmed orders
+  reservedStems  Int      @default(0) // Stems held by PENDING_PAYMENT orders
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([stemSkuId, expiresAt])
+}
+
+// --- Catalog: Bouquets, Tiers & Stem Recipes ---
+
+model Bouquet {
+  id          String        @id @default(cuid())
+  slug        String        @unique
+  name        String
+  description String
+  occasion    String        // Birthday, Romantic, Sympathy, Congratulations, Everyday
+  flowerType  String        // Roses, Lilies, Mixed Seasonal, Orchids
+  imageUrl    String
+  isActive    Boolean       @default(true)
+  tiers       BouquetTier[]
+  orderItems  OrderItem[]
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+}
+
+model BouquetTier {
+  id          String           @id @default(cuid())
+  bouquetId   String
+  bouquet     Bouquet          @relation(fields: [bouquetId], references: [id], onDelete: Cascade)
+  tierName    String           // Standard | Deluxe | Premium
+  stemCount   Int
+  priceCents  Int              // ETB cents (e.g. 240000 = 2,400.00 ETB)
+  description String
+  recipes     TierStemRecipe[]
+  orderItems  OrderItem[]
+
+  @@unique([bouquetId, tierName])
+}
+
+model TierStemRecipe {
+  id            String      @id @default(cuid())
+  bouquetTierId String
+  bouquetTier   BouquetTier @relation(fields: [bouquetTierId], references: [id], onDelete: Cascade)
+  stemSkuId     String
+  stemSku       StemSku     @relation(fields: [stemSkuId], references: [id], onDelete: Restrict)
+  stemsRequired Int
+
+  @@unique([bouquetTierId, stemSkuId])
+}
+
+model AddOn {
+  id         String           @id @default(cuid())
+  code       String           @unique
+  name       String
+  category   AddOnCategory
+  priceCents Int
+  isActive   Boolean          @default(true)
+  orderItems OrderItemAddOn[]
+}
+
+// --- Delivery Zones & Time-Window Capacity ---
+
+model DeliveryZone {
+  id            String         @id @default(cuid())
+  code          String         @unique // e.g. "zone-bole"
+  name          String         // e.g. "Bole & Airport Area"
+  feeCents      Int
+  isActive      Boolean        @default(true)
+  deliverySlots DeliverySlot[]
+  orders        Order[]
+}
+
+model DeliverySlot {
+  id             String       @id @default(cuid())
+  zoneId         String
+  zone           DeliveryZone @relation(fields: [zoneId], references: [id], onDelete: Restrict)
+  deliveryDate   DateTime     @db.Date
+  windowLabel    String       // e.g. "2:30 PM – 5:30 PM EAT"
+  cutoffAt       DateTime     // Same-day 14:00 EAT cutoff timestamp
+  maxCapacity    Int
+  bookedCount    Int          @default(0) // Active soft holds + confirmed orders
+  isPaused       Boolean      @default(false)
+  orders         Order[]
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@unique([zoneId, deliveryDate, windowLabel])
+  @@index([zoneId, deliveryDate])
+}
+
+// --- Orders, Soft Holds & Courier Delivery Proof ---
+
+model Order {
+  id                  String          @id @default(cuid())
+  orderNumber         String          @unique // e.g. "PS-482910"
+  txRef               String          @unique // Idempotent payment reference
+  chapaRef            String?         @unique
+  status              OrderStatus     @default(PENDING_PAYMENT)
+  paymentProvider     PaymentProvider @default(CHAPA)
+  currency            String          @default("ETB")
+
+  subtotalCents       Int
+  deliveryFeeCents    Int
+  totalCents          Int
+
+  holdExpiresAt       DateTime        // 15-minute payment reservation deadline
+  paidAt              DateTime?
+
+  zoneId              String
+  zone                DeliveryZone    @relation(fields: [zoneId], references: [id], onDelete: Restrict)
+  slotId              String
+  slot                DeliverySlot    @relation(fields: [slotId], references: [id], onDelete: Restrict)
+
+  // Separated Buyer & Recipient Details
+  senderName          String
+  senderEmail         String?
+  senderPhone         String?
+  isAnonymous         Boolean         @default(false)
+
+  recipientName       String
+  recipientPhone      String
+  deliveryAddress     String
+  landmark            String?
+  handoffRule         HandoffRule     @default(HAND_TO_RECIPIENT)
+
+  giftMessage         String
+  substitutionConsent Boolean         @default(true)
+
+  // Courier Trip & Photo Proof
+  tripToken           String          @unique @default(cuid())
+  riderName           String?
+  riderPhone          String?
+  dispatchedAt        DateTime?
+  deliveredAt         DateTime?
+  proofPhotoUrl       String?
+  recipientReceived   Boolean?
+  deliveryNotes       String?
+
+  items               OrderItem[]
+  stemReservations    OrderStemReservation[]
+
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  @@index([status, holdExpiresAt])
+  @@index([slotId, status])
+}
+
+model OrderItem {
+  id             String           @id @default(cuid())
+  orderId        String
+  order          Order            @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  bouquetId      String
+  bouquet        Bouquet          @relation(fields: [bouquetId], references: [id], onDelete: Restrict)
+  tierId         String
+  tier           BouquetTier      @relation(fields: [tierId], references: [id], onDelete: Restrict)
+  bouquetName    String           // Snapshot at order time
+  tierName       String
+  stemCount      Int
+  unitPriceCents Int
+  quantity       Int
+  addOns         OrderItemAddOn[]
+}
+
+model OrderItemAddOn {
+  id          String    @id @default(cuid())
+  orderItemId String
+  orderItem   OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  addOnId     String
+  addOn       AddOn     @relation(fields: [addOnId], references: [id], onDelete: Restrict)
+  name        String    // Snapshot at order time
+  priceCents  Int
+}
+
+model OrderStemReservation {
+  id          String   @id @default(cuid())
+  orderId     String
+  order       Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  stemBatchId String
+  stemsHeld   Int
+  released    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  @@index([orderId, released])
+}
