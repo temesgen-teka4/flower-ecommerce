@@ -1,173 +1,191 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Prisma, type OrderStatus } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 
-const VALID_ORDER_STATUSES = new Set<OrderStatus>([
+const VALID_STATUSES = [
   'PENDING_PAYMENT',
   'CONFIRMED',
-  'PREPARING',
+  'IN_PREP',
+  'READY_FOR_DISPATCH',
   'OUT_FOR_DELIVERY',
   'DELIVERED',
   'CANCELLED',
-  'EXPIRED',
-]);
+] as const;
 
-function formatDateLabel(date: Date, now: Date): string {
-  const iso = date.toISOString().slice(0, 10);
-  const eatTodayIso = new Date(now.getTime() + 3 * 60 * 60 * 1000)
-    .toISOString()
-    .slice(0, 10);
-  const eatTomorrowIso = new Date(now.getTime() + 27 * 60 * 60 * 1000)
-    .toISOString()
-    .slice(0, 10);
+type OrderStatus = (typeof VALID_STATUSES)[number];
 
-  if (iso === eatTodayIso) return `Today (${iso})`;
-  if (iso === eatTomorrowIso) return `Tomorrow (${iso})`;
-  return iso;
+interface RawOrderItem {
+  id: string;
+  quantity?: number | null;
+  bouquetName?: string | null;
+  tierName?: string | null;
+  stemCount?: number | null;
+  addOns?: unknown;
+  bouquet?: { name?: string | null } | null;
+  tier?: { tierName?: string | null; name?: string | null; stemCount?: number | null } | null;
 }
 
-export async function GET(request: NextRequest) {
-  try {
-    const searchParams = request.nextUrl.searchParams;
-    const dateParam = searchParams.get('date')?.trim(); // YYYY-MM-DD
-    const windowParam = searchParams.get('window')?.trim(); // windowLabel or slotId
-    const zoneParam = searchParams.get('zone')?.trim(); // zone code, id, or "all"
-    const statusParam = searchParams.get('status')?.trim(); // single, CSV, or "all"
+interface RawOrderRecord {
+  id: string;
+  orderNumber?: string | null;
+  deliveryDate?: string | Date | null;
+  deliverySlotLabel?: string | null;
+  timeSlotLabel?: string | null;
+  zoneName?: string | null;
+  deliveryZone?: { name?: string | null } | null;
+  recipientName?: string | null;
+  recipientPhone?: string | null;
+  landmarkNotes?: string | null;
+  handoffRule?: string | null;
+  senderName?: string | null;
+  buyerName?: string | null;
+  isAnonymousGift?: boolean | null;
+  giftMessage?: string | null;
+  totalCents?: number | null;
+  status?: string | null;
+  createdAt?: string | Date | null;
+  items?: RawOrderItem[];
+  orderItems?: RawOrderItem[];
+}
 
-    if (dateParam && !/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
-      return NextResponse.json(
-        { message: 'Invalid date format. Expected YYYY-MM-DD.' },
-        { status: 400 }
-      );
+function formatDateKey(value: string | Date | null | undefined): string {
+  if (!value) return 'Unscheduled';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toISOString().slice(0, 10);
     }
+    return trimmed;
+  }
+  if (Number.isNaN(value.getTime())) return 'Unscheduled';
+  return value.toISOString().slice(0, 10);
+}
 
-    const where: Prisma.OrderWhereInput = {};
+function normalizeStatus(raw: string | null | undefined): OrderStatus {
+  const upper = (raw ?? 'CONFIRMED').toUpperCase();
+  if ((VALID_STATUSES as readonly string[]).includes(upper)) {
+    return upper as OrderStatus;
+  }
+  return 'CONFIRMED';
+}
 
-    if (statusParam && statusParam.toLowerCase() !== 'all') {
-      const requestedStatuses = statusParam
-        .split(',')
-        .map((s) => s.trim().toUpperCase())
-        .filter((s): s is OrderStatus =>
-          VALID_ORDER_STATUSES.has(s as OrderStatus)
-        );
-
-      if (requestedStatuses.length === 0) {
-        return NextResponse.json(
-          { message: `Unsupported order status filter: ${statusParam}` },
-          { status: 400 }
-        );
+function parseAddOnsSummary(rawAddOns: unknown): string[] {
+  if (!Array.isArray(rawAddOns)) return [];
+  return rawAddOns
+    .map((entry) => {
+      if (typeof entry === 'string') return entry;
+      if (entry && typeof entry === 'object' && 'name' in entry) {
+        return String((entry as { name?: unknown }).name ?? '');
       }
+      return '';
+    })
+    .filter(Boolean);
+}
 
-      where.status =
-        requestedStatuses.length === 1
-          ? requestedStatuses[0]
-          : { in: requestedStatuses };
+function normalizeOrder(record: RawOrderRecord, index: number) {
+  const isAnonymousGift = Boolean(record.isAnonymousGift);
+  const rawSender = record.senderName ?? record.buyerName ?? null;
+  const rawItems = Array.isArray(record.items)
+    ? record.items
+    : Array.isArray(record.orderItems)
+      ? record.orderItems
+      : [];
+
+  return {
+    id: record.id,
+    orderNumber:
+      record.orderNumber ?? `ORD-${String(index + 1001).padStart(4, '0')}`,
+    deliveryDate: formatDateKey(record.deliveryDate),
+    deliverySlotLabel:
+      record.deliverySlotLabel ?? record.timeSlotLabel ?? 'Morning Window (9:00 AM - 12:00 PM)',
+    zoneName:
+      record.zoneName ?? record.deliveryZone?.name ?? 'Bole / Atlas · Addis Ababa',
+    recipientName: record.recipientName ?? 'Recipient',
+    recipientPhone: record.recipientPhone ?? '',
+    landmarkNotes: record.landmarkNotes ?? null,
+    handoffRule: record.handoffRule ?? null,
+    senderName: isAnonymousGift ? null : rawSender,
+    isAnonymousGift,
+    giftMessage: record.giftMessage ?? null,
+    totalCents: typeof record.totalCents === 'number' ? record.totalCents : 0,
+    status: normalizeStatus(record.status),
+    items: rawItems.map((item, itemIdx) => ({
+      id: item.id ?? `${record.id}-item-${itemIdx}`,
+      bouquetName:
+        item.bouquetName ?? item.bouquet?.name ?? 'Signature Bouquet',
+      tierName:
+        item.tierName ?? item.tier?.tierName ?? item.tier?.name ?? 'Standard',
+      stemCount:
+        typeof item.stemCount === 'number'
+          ? item.stemCount
+          : (item.tier?.stemCount ?? 12),
+      quantity: typeof item.quantity === 'number' ? item.quantity : 1,
+      addOnsSummary: parseAddOnsSummary(item.addOns),
+    })),
+  };
+}
+
+export async function GET(req: NextRequest): Promise<NextResponse> {
+  try {
+    const { searchParams } = new URL(req.url);
+    const statusFilter = searchParams.get('status')?.trim().toUpperCase() ?? '';
+    const deliveryDateFilter = searchParams.get('deliveryDate')?.trim() ?? '';
+
+    const where: Record<string, unknown> = {};
+    if (
+      statusFilter &&
+      statusFilter !== 'ALL' &&
+      (VALID_STATUSES as readonly string[]).includes(statusFilter)
+    ) {
+      where.status = statusFilter;
     }
 
-    if (zoneParam && zoneParam.toLowerCase() !== 'all') {
-      where.zone = {
-        OR: [{ code: zoneParam }, { id: zoneParam }],
+    const db = prisma as unknown as {
+      order: {
+        findMany: (args: Record<string, unknown>) => Promise<RawOrderRecord[]>;
       };
-    }
+      storeSetting?: {
+        findFirst?: (args?: Record<string, unknown>) => Promise<{
+          sameDayPaused?: boolean;
+          value?: string;
+        } | null>;
+      };
+    };
 
-    const slotFilter: Prisma.DeliverySlotWhereInput = {};
-    if (dateParam) {
-      slotFilter.deliveryDate = new Date(`${dateParam}T00:00:00.000Z`);
-    }
-    if (windowParam && windowParam.toLowerCase() !== 'all') {
-      slotFilter.OR = [{ windowLabel: windowParam }, { id: windowParam }];
-    }
-    if (Object.keys(slotFilter).length > 0) {
-      where.slot = slotFilter;
-    }
-
-    const now = new Date();
-
-    const orders = await prisma.order.findMany({
+    const rawOrders = await db.order.findMany({
       where,
+      orderBy: [{ deliveryDate: 'asc' }, { createdAt: 'desc' }],
       include: {
-        zone: {
-          select: { id: true, code: true, name: true, feeCents: true },
-        },
-        slot: {
-          select: { id: true, deliveryDate: true, windowLabel: true },
-        },
-        items: {
-          include: {
-            addOns: {
-              select: { id: true, name: true, priceCents: true },
-            },
-          },
-        },
+        items: true,
+        deliveryZone: true,
       },
-      orderBy: [
-        { slot: { deliveryDate: 'asc' } },
-        { slot: { windowLabel: 'asc' } },
-        { createdAt: 'asc' },
-      ],
     });
 
-    const formattedOrders = orders.map((order) => ({
-      id: order.id,
-      orderNumber: order.orderNumber,
-      status: order.status,
-      tripToken: order.tripToken,
-      deliveryDateISO: order.slot.deliveryDate.toISOString().slice(0, 10),
-      deliveryDateLabel: formatDateLabel(order.slot.deliveryDate, now),
-      windowLabel: order.slot.windowLabel,
-      zoneId: order.zone.id,
-      zoneCode: order.zone.code,
-      zoneName: order.zone.name,
-      senderName: order.senderName,
-      senderPhone: order.senderPhone ?? undefined,
-      isAnonymous: order.isAnonymous,
-      recipientName: order.recipientName,
-      recipientPhone: order.recipientPhone,
-      deliveryAddress: order.deliveryAddress,
-      landmark: order.landmark ?? undefined,
-      handoffRule: order.handoffRule,
-      giftMessage: order.giftMessage,
-      substitutionConsent: order.substitutionConsent,
-      riderName: order.riderName,
-      riderPhone: order.riderPhone,
-      totalCents: order.totalCents,
-      createdAt: order.createdAt.toISOString(),
-      items: order.items.map((item) => ({
-        id: item.id,
-        bouquetName: item.bouquetName,
-        tierName: item.tierName,
-        stemCount: item.stemCount,
-        quantity: item.quantity,
-        addOns: item.addOns.map((a) => a.name),
-      })),
-    }));
+    let orders = rawOrders.map((record, idx) => normalizeOrder(record, idx));
 
-    return NextResponse.json(
-      {
-        count: formattedOrders.length,
-        filters: {
-          date: dateParam ?? null,
-          window: windowParam ?? null,
-          zone: zoneParam ?? null,
-          status: statusParam ?? null,
-        },
-        orders: formattedOrders,
-      },
-      {
-        status: 200,
-        headers: {
-          'Cache-Control': 'no-store, max-age=0',
-        },
+    if (deliveryDateFilter && deliveryDateFilter.toUpperCase() !== 'ALL') {
+      orders = orders.filter((o) => o.deliveryDate === deliveryDateFilter);
+    }
+
+    let sameDayPaused = false;
+    if (typeof db.storeSetting?.findFirst === 'function') {
+      const setting = await db.storeSetting.findFirst();
+      if (typeof setting?.sameDayPaused === 'boolean') {
+        sameDayPaused = setting.sameDayPaused;
+      } else if (setting?.value === 'true') {
+        sameDayPaused = true;
       }
-    );
+    }
+
+    return NextResponse.json({
+      orders,
+      sameDayPaused,
+    });
   } catch (err) {
+    console.error('[GET /api/admin/orders] Error:', err);
     return NextResponse.json(
-      {
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Unable to load florist fulfillment orders.',
-      },
+      { message: 'Failed to load admin order fulfillment queue.' },
       { status: 500 }
     );
   }
